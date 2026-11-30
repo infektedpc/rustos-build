@@ -24,6 +24,12 @@ pub const REPO_ORDER: &[&str] = &[
     "rustos-interrupts",
     "rustos-scheduler",
     "rustos-process",
+    // The syscall ABI + IPC model (Batch 12): the kernel, libc,
+    // and the process model all depend on `rustos-syscall`, and
+    // libc + the kernel depend on `rustos-ipc` — before the
+    // kernel, which embeds the userspace ELFs (see main.rs).
+    "rustos-syscall",
+    "rustos-ipc",
     "rustos-nic",
     "rustos-net",
     "rustos-netapps",
