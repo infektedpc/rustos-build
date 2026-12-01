@@ -51,6 +51,12 @@ pub const REPO_ORDER: &[&str] = &[
     // depends on rustos-libc, embedded by the kernel's build.rs,
     // built BEFORE the kernel.
     "rustos-sh",
+    // The userspace init / service manager (Batch 13): same shape
+    // as rustos-hello and rustos-sh — depends on rustos-libc,
+    // embedded by the kernel's build.rs, built BEFORE the kernel.
+    // It is the FIRST userspace program the kernel loads, and it
+    // spawns the shell and hello itself.
+    "rustos-init",
     "rustos-installer",
 ];
 
@@ -217,7 +223,7 @@ pub fn run_command(dir: &Path, program: &str, args: &[&str]) -> Result<(bool, St
 /// special case. Every other repo tests with plain `cargo test`.
 pub fn test_args_for(name: &str) -> Vec<&'static str> {
     match name {
-        "rustos-kernel" | "rustos-hello" | "rustos-sh" => {
+        "rustos-kernel" | "rustos-hello" | "rustos-sh" | "rustos-init" => {
             vec!["test", "--quiet", "--target", "x86_64-unknown-linux-gnu"]
         }
         _ => vec!["test", "--quiet"],

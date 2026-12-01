@@ -216,11 +216,11 @@ fn main() -> ExitCode {
             let (mut results, failed) = do_test(&root);
             if !failed {
                 let repos = discover_repos(&root);
-                // rustos-hello and rustos-sh FIRST: the kernel's
-                // build.rs embeds both ELFs, so the kernel build
-                // must find freshly built program binaries
-                // (otherwise it embeds empty placeholders and boots
-                // without userspace).
+                // rustos-hello, rustos-sh, and rustos-init FIRST:
+                // the kernel's build.rs embeds all three ELFs, so
+                // the kernel build must find freshly built program
+                // binaries (otherwise it embeds empty placeholders
+                // and boots without userspace).
                 if let Some(hello) = repo(&repos, "rustos-hello") {
                     if hello.present {
                         println!("building rustos-hello ...");
@@ -247,6 +247,18 @@ fn main() -> ExitCode {
                         if ok {
                             println!("verifying rustos-sh allocator wiring ...");
                             results.push(verify_program_allocator(sh, "sh"));
+                        }
+                    }
+                }
+                if let Some(init) = repo(&repos, "rustos-init") {
+                    if init.present {
+                        println!("building rustos-init ...");
+                        let r = cargo_build(init);
+                        let ok = r.status == StepStatus::Pass;
+                        results.push(r);
+                        if ok {
+                            println!("verifying rustos-init allocator wiring ...");
+                            results.push(verify_program_allocator(init, "init"));
                         }
                     }
                 }
