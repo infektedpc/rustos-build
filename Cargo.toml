@@ -12,3 +12,9 @@ path = "src/main.rs"
 [lib]
 name = "rustos_build"
 path = "src/lib.rs"
+
+[dependencies]
+# The ramdisk image (Batch 14): `do_image` builds the 1 MiB rustfs
+# image the bootloader places on the ESP as `ramdisk`, seeded with
+# the four files below (see `build_ramdisk_image`).
+rustos-fs = { path = "../rustos-fs" }

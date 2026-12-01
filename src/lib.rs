@@ -12,6 +12,10 @@ use std::process::Command;
 pub const REPO_ORDER: &[&str] = &[
     "rustos-toolchain",
     "rustos-bootloader",
+    // The hardware-abstraction layer (Phase 0 of the RISC-V port):
+    // core-only traits + types, host-tested — before the kernel,
+    // which depends on it.
+    "rustos-hal",
     // The framebuffer console (Batch 10): pixel drawing (rustos-fb)
     // plus the terminal layer (rustos-tty) the kernel mirrors its
     // console output through — before the kernel, which depends on
@@ -43,6 +47,12 @@ pub const REPO_ORDER: &[&str] = &[
     "rustos-power",
     "rustos-users",
     "rustos-libc",
+    // The userspace coreutils library (Batch 14): `ls` / `cat` /
+    // `uname` / `clear` over `rustos_libc::Syscalls`, depended on
+    // by `rustos-sh` — tested before the shell, which uses it.
+    // Lib-only (no binary), so the `build` flow has no allocator
+    // check or binary step for it; `cargo test` covers it.
+    "rustos-coreutils",
     // The first userspace program (Batch 8): depends on rustos-libc,
     // and the kernel's build.rs embeds its ELF — so it must be
     // built BEFORE the kernel in the `build` flow (see main.rs).
@@ -186,6 +196,81 @@ pub fn any_failed(results: &[RepoResult]) -> bool {
     results.iter().any(|r| r.status == StepStatus::Fail)
 }
 
+/// The ramdisk seed files (Batch 14): exactly the four files the
+/// host shell demo seeds (`rustos-shell`'s `InMemoryFs::seeded`),
+/// so the on-box shell answers the same `ls` / `cat` as the demo.
+pub const RAMDISK_SEED_FILES: &[(&str, &str)] = &[
+    ("/hello.txt", "Hello from RustOS!\n"),
+    (
+        "/README.txt",
+        "RustOS 0.1.0\nA tiny operating system written in Rust.\nTry: help, ls, cat /hello.txt, uname\n",
+    ),
+    ("/etc/motd", "Welcome to RustOS.\n"),
+    ("/etc/hostname", "rustos\n"),
+];
+
+/// Build the 1 MiB rustfs ramdisk image for the disk image: a fresh
+/// `Filesystem` seeded with [`RAMDISK_SEED_FILES`]. The image is
+/// written next to `disk.img` as `ramdisk.img` (kept and
+/// inspectable) and passed to the bootloader CLI as `--ramdisk`, so
+/// the UEFI stage loads it and the kernel installs it as its
+/// read-only root fs. A build error here is loud — an image without
+/// its ramdisk would boot a shell whose `ls` / `cat` answer
+/// `-ENOENT` with no visible cause.
+pub fn build_ramdisk_image() -> Result<Vec<u8>, String> {
+    let mut fs = rustos_fs::Filesystem::create_mb(1)
+        .map_err(|e| format!("ramdisk: cannot create 1 MiB rustfs image: {e:?}"))?;
+    for (path, contents) in RAMDISK_SEED_FILES {
+        fs.write_file(path, contents.as_bytes()).map_err(|e| {
+            format!("ramdisk: cannot seed {path}: {e:?}")
+        })?;
+    }
+    Ok(fs.into_image())
+}
+
+/// The disk-partition seed files (Batch 15): the four ramdisk
+/// files, plus a marker that proves a file lives on the disk
+/// partition — writable, and still there after a reboot — rather
+/// than on the read-only ramdisk.
+pub const DISK_SEED_FILES: &[(&str, &str)] = &[
+    ("/hello.txt", "Hello from RustOS!\n"),
+    (
+        "/README.txt",
+        "RustOS 0.1.0\nA tiny operating system written in Rust.\nTry: help, ls, cat /hello.txt, uname\n",
+    ),
+    ("/etc/motd", "Welcome to RustOS.\n"),
+    ("/etc/hostname", "rustos\n"),
+    (
+        "/disk.txt",
+        "This file lives on the disk partition.\nWrites here persist across reboots.\n",
+    ),
+];
+
+/// Size of the disk RUSTFS partition, in MiB (Batch 15): 8 MiB
+/// (2048 blocks, 64 inodes) — room for the five seed files plus
+/// a working set of user files, small enough to cache whole in
+/// the kernel heap (see `rustos-kernel/src/fs.rs`).
+pub const DISKFS_SIZE_MB: usize = 8;
+
+/// Build the rustfs disk-partition image: a fresh `Filesystem`
+/// seeded with [`DISK_SEED_FILES`]. The image is written next
+/// to `disk.img` as `rustfs.img` (kept and inspectable) and
+/// appended to the disk as its second GPT partition by
+/// `rustos-image append-rustfs`, so the kernel mounts it at boot
+/// as its writable root fs. A build error here is loud, like the
+/// ramdisk's: an image without its disk partition would boot
+/// with the ramdisk as root and `write` answering `-EBADF` with
+/// no visible cause.
+pub fn build_diskfs_image() -> Result<Vec<u8>, String> {
+    let mut fs = rustos_fs::Filesystem::create_mb(DISKFS_SIZE_MB)
+        .map_err(|e| format!("diskfs: cannot create {DISKFS_SIZE_MB} MiB rustfs image: {e:?}"))?;
+    for (path, contents) in DISK_SEED_FILES {
+        fs.write_file(path, contents.as_bytes())
+            .map_err(|e| format!("diskfs: cannot seed {path}: {e:?}"))?;
+    }
+    Ok(fs.into_image())
+}
+
 /// Run a command in `dir`, capturing stdout+stderr.
 /// Returns (success, combined output tail, up to ~2000 chars).
 ///
@@ -230,6 +315,97 @@ pub fn test_args_for(name: &str) -> Vec<&'static str> {
     }
 }
 
+/// Repos whose libraries cross-check for `riscv64gc-unknown-none-elf`
+/// (Phase 0 of the RISC-V port), in dependency order. This is the
+/// proof that the "shared" code really is shared: every crate here
+/// compiles for the bare-metal riscv target with no x86 assumptions.
+///
+/// Deliberately NOT in this list, with the reason:
+/// * `rustos-shell` — the lib is std-only by design (the on-box
+///   shell is `rustos-sh`, which IS here); only its `parser` module
+///   is core-only. A no_std shell lib is a later phase's job.
+/// * `rustos-netapps` — std-only, host-tested only; not in the
+///   booting system and not a kernel dep.
+/// * `rustos-image`, `rustos-bootloader`, `rustos-runner`,
+///   `rustos-installer`, `rustos-toolchain`, `rustos-build` — host
+///   tools. They run on Joel's box (std), never on the target.
+/// * `rustos-fs`'s `rustos-mkfs` *binary* is host-only too — the
+///   check below is `--lib` (with the `no_std` feature, the mode the
+///   kernel already uses) for that reason.
+pub const RISCV_CHECK_REPOS: &[&str] = &[
+    "rustos-hal",
+    "rustos-syscall",
+    "rustos-ipc",
+    "rustos-fs",
+    "rustos-memory",
+    "rustos-scheduler",
+    "rustos-process",
+    "rustos-libc",
+    "rustos-coreutils",
+    "rustos-interrupts",
+    "rustos-storage",
+    "rustos-nic",
+    "rustos-drivers",
+    "rustos-fb",
+    "rustos-tty",
+    "rustos-users",
+    "rustos-net",
+    "rustos-power",
+    "rustos-nvme",
+    "rustos-usb",
+    "rustos-hello",
+    "rustos-sh",
+    "rustos-init",
+    "rustos-kernel",
+];
+
+/// Check args for a riscv64 cross-check of one repo: `cargo check
+/// --target riscv64gc-unknown-none-elf --lib`. `rustos-fs` needs its
+/// `no_std` feature (the mode the kernel already uses — the default
+/// feature set is std, and the bare-metal target has no `std`).
+/// The kernel is the exception: its binary is riscv64-buildable
+/// since Phase 1 (OpenSBI `_start`, SBI console, DTB parse), so
+/// its check covers lib + bin — the bin is where `_start` and the
+/// panic handler live, and a lib-only check would miss them. Every
+/// other repo's binary is host-only (or x86_64-only, for the
+/// userspace programs), so they stay `--lib`.
+pub fn riscv_check_args_for(name: &str) -> Vec<&'static str> {
+    match name {
+        "rustos-fs" => vec![
+            "check",
+            "--target",
+            "riscv64gc-unknown-none-elf",
+            "--features",
+            "no_std",
+            "--lib",
+        ],
+        "rustos-kernel" => vec!["check", "--target", "riscv64gc-unknown-none-elf"],
+        _ => vec!["check", "--target", "riscv64gc-unknown-none-elf", "--lib"],
+    }
+}
+
+/// Run `cargo check --target riscv64gc-unknown-none-elf` for one
+/// repo's library (see [`riscv_check_args_for`]). Missing repos are
+/// SKIPPED. The result is named `<repo> (riscv64)` so the summary
+/// distinguishes it from the host test of the same repo.
+pub fn cargo_check_riscv(repo: &RepoInfo) -> RepoResult {
+    let name = format!("{} (riscv64)", repo.name);
+    if !repo.present {
+        return RepoResult::skipped(&name, &repo.path);
+    }
+    match run_command(&repo.path, "cargo", &riscv_check_args_for(&repo.name)) {
+        Ok((true, _)) => RepoResult::pass(
+            &name,
+            "cargo check --target riscv64gc-unknown-none-elf passed",
+        ),
+        Ok((false, out)) => RepoResult::fail(
+            &name,
+            &format!("riscv64 check failed: {}", last_line(&out)),
+        ),
+        Err(e) => RepoResult::fail(&name, &e),
+    }
+}
+
 /// Run `cargo test` in a repo. Missing repos are SKIPPED.
 pub fn cargo_test(repo: &RepoInfo) -> RepoResult {
     if !repo.present {
@@ -243,6 +419,192 @@ pub fn cargo_test(repo: &RepoInfo) -> RepoResult {
         ),
         Err(e) => RepoResult::fail(&repo.name, &e),
     }
+}
+
+/// The riscv64 kernel's entry address (Phase 1 of the RISC-V
+/// port): OpenSBI jumps to `_start` at 0x80200000 — NOT 0x80000000
+/// (OpenSBI itself occupies the bottom of RAM; a script that still
+/// says 0x80000000 collides with it and nothing boots).
+pub const RISCV_KERNEL_ENTRY: usize = 0x80200000;
+
+/// Detail line for a built riscv64 kernel ELF: path, size, entry,
+/// and the QEMU command that boots it. Pure function —
+/// unit-tested.
+///
+/// The boot line (Phase 6): the disk drive first (so the blk
+/// device keeps DTB slot 0), then the GPU device (slot 1), with
+/// `-display gtk` for the GPU window and `-serial stdio` keeping
+/// the serial log on stdout — `-nographic` would kill the
+/// display, so it is gone. Phase 7 adds the net device (slot 2):
+/// user-mode networking, guest 10.0.2.15, gateway 10.0.2.2 —
+/// only the gateway answers ICMP under it. Run it from the
+/// rust-os/ dir (the disk image path is relative to it).
+pub fn riscv_kernel_elf_detail(elf: &Path, size: u64) -> String {
+    format!(
+        "riscv64 kernel ELF {} ({} bytes, entry 0x{:x}) — boot: qemu-system-riscv64 -machine virt -m 512M -display gtk -serial stdio -bios default -kernel {} -drive file=disk-riscv.img,format=raw,if=none,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-gpu-device -netdev user,id=net0 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56",
+        elf.display(),
+        size,
+        RISCV_KERNEL_ENTRY,
+        elf.display()
+    )
+}
+
+/// Build the riscv64 kernel ELF (Phase 1 of the RISC-V port):
+/// `cargo build --target riscv64gc-unknown-none-elf` in
+/// rustos-kernel. The ELF lands at
+/// `target/riscv64gc-unknown-none-elf/debug/rustos-kernel` with
+/// entry [`RISCV_KERNEL_ENTRY`] — boot it directly with QEMU (see
+/// [`riscv_kernel_elf_detail`]); the riscv64 disk image
+/// (`disk-riscv.img`, Phase 5) is a separate step in the CLI.
+/// Missing repo: SKIPPED. Build failure: FAIL with the last log
+/// line. A build that succeeds but leaves no ELF behind is FAIL
+/// too — a missing file here would mean the next step silently
+/// boots nothing. An ELF whose entry is not
+/// [`RISCV_KERNEL_ENTRY`] is FAIL too (cargo does not track
+/// `linker.ld` — see [`read_elf64_entry`]).
+pub fn cargo_build_riscv_kernel(repo: &RepoInfo) -> RepoResult {
+    let name = "rustos-kernel (riscv64 elf)";
+    if !repo.present {
+        return RepoResult::skipped(name, &repo.path);
+    }
+    match run_command(
+        &repo.path,
+        "cargo",
+        &["build", "--target", "riscv64gc-unknown-none-elf"],
+    ) {
+        Ok((true, _)) => {
+            let elf = repo
+                .path
+                .join("target")
+                .join("riscv64gc-unknown-none-elf")
+                .join("debug")
+                .join("rustos-kernel");
+            match std::fs::metadata(&elf) {
+                Ok(m) => match read_elf64_entry(&elf) {
+                    Some(actual) if actual as usize == RISCV_KERNEL_ENTRY => {
+                        RepoResult::pass(name, &riscv_kernel_elf_detail(&elf, m.len()))
+                    }
+                    Some(actual) => RepoResult::fail(
+                        name,
+                        &format!(
+                            "ELF entry mismatch: {} has entry 0x{:x}, want 0x{:x} — cargo does not track linker.ld; touch the bin source (src/riscv_entry.rs) and rebuild",
+                            elf.display(),
+                            actual,
+                            RISCV_KERNEL_ENTRY
+                        ),
+                    ),
+                    None => RepoResult::fail(
+                        name,
+                        &format!("built, but {} is not a readable ELF64 file", elf.display()),
+                    ),
+                },
+                Err(e) => RepoResult::fail(
+                    name,
+                    &format!("built, but ELF not found at {}: {}", elf.display(), e),
+                ),
+            }
+        }
+        Ok((false, out)) => RepoResult::fail(
+            name,
+            &format!("riscv64 kernel build failed: {}", last_line(&out)),
+        ),
+        Err(e) => RepoResult::fail(name, &e),
+    }
+}
+
+/// Build one userspace program for riscv64 (Phase 3 of the
+/// RISC-V port): `cargo build --target
+/// riscv64gc-unknown-none-elf` in the program's repo. The ELF
+/// lands at `target/riscv64gc-unknown-none-elf/debug/<bin>` with
+/// the given entry (the program's slot base, e.g. hello
+/// 0x83000000) — the kernel embeds it via `include_bytes!` (see
+/// [`riscv_program_elf_detail`]). Missing repo: SKIPPED. Build
+/// failure: FAIL with the last log line. A build that succeeds
+/// but leaves no ELF behind is FAIL too.
+pub fn cargo_build_riscv_program(repo: &RepoInfo, bin: &str, entry: usize) -> RepoResult {
+    let name = format!("{} (riscv64 elf)", repo.name);
+    if !repo.present {
+        return RepoResult::skipped(&name, &repo.path);
+    }
+    match run_command(
+        &repo.path,
+        "cargo",
+        &["build", "--target", "riscv64gc-unknown-none-elf"],
+    ) {
+        Ok((true, _)) => {
+            let elf = repo
+                .path
+                .join("target")
+                .join("riscv64gc-unknown-none-elf")
+                .join("debug")
+                .join(bin);
+            match std::fs::metadata(&elf) {
+                Ok(m) => match read_elf64_entry(&elf) {
+                    Some(actual) if actual as usize == entry => {
+                        RepoResult::pass(&name, &riscv_program_elf_detail(&elf, m.len(), entry))
+                    }
+                    Some(actual) => RepoResult::fail(
+                        &name,
+                        &format!(
+                            "ELF entry mismatch: {} has entry 0x{:x}, want 0x{:x} — cargo does not track linker.ld; touch the bin source (src/bin/{}.rs) and rebuild",
+                            elf.display(),
+                            actual,
+                            entry,
+                            bin
+                        ),
+                    ),
+                    None => RepoResult::fail(
+                        &name,
+                        &format!("built, but {} is not a readable ELF64 file", elf.display()),
+                    ),
+                },
+                Err(e) => RepoResult::fail(
+                    &name,
+                    &format!("built, but ELF not found at {}: {}", elf.display(), e),
+                ),
+            }
+        }
+        Ok((false, out)) => RepoResult::fail(
+            &name,
+            &format!("riscv64 {} build failed: {}", bin, last_line(&out)),
+        ),
+        Err(e) => RepoResult::fail(&name, &e),
+    }
+}
+
+/// Read an ELF64 little-endian file's entry point (e_entry at
+/// offset 24) — the read-back the build steps use so a stale ELF
+/// (cargo does not track `linker.ld`) cannot pass as the entry it
+/// was asked for. Returns `None` when the file is not a readable
+/// ELF64 LE header.
+pub fn read_elf64_entry(elf: &Path) -> Option<u64> {
+    let bytes = std::fs::read(elf).ok()?;
+    // ELF64 header: 16-byte ident, then e_type (2), e_machine
+    // (2), e_version (4), e_entry (8, offset 24), all LE.
+    if bytes.len() < 32 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+        return None;
+    }
+    Some(u64::from_le_bytes(bytes[24..32].try_into().ok()?))
+}
+
+/// Detail line for a riscv64 userspace-program ELF: path, size,
+/// and entry — the three facts the kernel build consumes (the
+/// entry must be the program's slot base, or the kernel's loader
+/// maps it at the wrong address). The entry is read back from the
+/// ELF header itself ([`read_elf64_entry`]), not taken from the
+/// caller's `entry`: cargo does not track `linker.ld`, so a script
+/// change that never relinked would otherwise report the requested
+/// entry over a stale ELF. No QEMU hint here: programs do not boot
+/// alone — the kernel ELF (see [`riscv_kernel_elf_detail`]) loads
+/// them.
+pub fn riscv_program_elf_detail(elf: &Path, size: u64, entry: usize) -> String {
+    format!(
+        "riscv64 {} ELF {} ({} bytes, entry 0x{:x}) — embedded by the riscv64 kernel build",
+        elf.file_name().unwrap_or_default().to_string_lossy(),
+        elf.display(),
+        size,
+        entry
+    )
 }
 
 /// Run `cargo build` in a repo. Missing repos are SKIPPED.
@@ -355,26 +717,67 @@ pub fn check_allocator_symbols(nm_output: &str) -> Result<(), String> {
 /// [`check_allocator_symbols`]. Missing repo/binary: SKIPPED.
 /// `nm` not on PATH, or the check failing: FAIL.
 pub fn verify_program_allocator(repo: &RepoInfo, bin: &str) -> RepoResult {
-    let name = format!("{}-allocator", repo.name);
+    verify_program_allocator_for_target(repo, bin, "x86_64-unknown-none")
+}
+
+/// Verify a userspace program binary's allocator wiring for one
+/// target triple: the freestanding ELF at
+/// `<repo>/target/<target>/debug/<bin>` must contain exactly one
+/// `RustosAlloc` static — see [`check_allocator_symbols`].
+///
+/// The `nm` differs by target: host GNU `nm` cannot parse a
+/// riscv64 ELF, so the riscv64 check reads `llvm-nm` out of the
+/// toolchain's sysroot (`rustc --print sysroot` +
+/// `/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-nm` — `rustup
+/// which llvm-nm` does not resolve, verified 2026-12-01, so do not
+/// use it). `llvm-nm` prints the same `<address> <type> <name>`
+/// lines, so [`check_allocator_symbols`] parses both unchanged.
+/// Missing repo/binary, or `llvm-nm` not found: SKIPPED for the
+/// binary, FAIL for the tool.
+pub fn verify_program_allocator_for_target(repo: &RepoInfo, bin: &str, target: &str) -> RepoResult {
+    // Step names stay short and stable: the x86 check keeps its
+    // old name (`rustos-hello-allocator`); the riscv one gains a
+    // suffix, so the two show as separate steps in one gate run.
+    let name = if target.starts_with("riscv") {
+        format!("{}-allocator-riscv64", repo.name)
+    } else {
+        format!("{}-allocator", repo.name)
+    };
     if !repo.present {
         return RepoResult::skipped(&name, &repo.path);
     }
     let binary = repo
         .path
         .join("target")
-        .join("x86_64-unknown-none")
+        .join(target)
         .join("debug")
         .join(bin);
     if !binary.is_file() {
         return RepoResult::skipped(&name, &binary);
     }
-    let Some(nm) = find_on_path("nm") else {
-        return RepoResult::fail(
-            &name,
-            "nm not found on PATH (binutils is required to verify the allocator wiring)",
-        );
+    let (nm, nm_desc) = if target == "riscv64gc-unknown-none-elf" {
+        match find_llvm_nm() {
+            Some(p) => (p, "llvm-nm (toolchain sysroot)"),
+            None => {
+                return RepoResult::fail(
+                    &name,
+                    "llvm-nm not found in the toolchain sysroot \
+                     (rustc --print sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-nm)",
+                );
+            }
+        }
+    } else {
+        match find_on_path("nm") {
+            Some(p) => (p, "nm"),
+            None => {
+                return RepoResult::fail(
+                    &name,
+                    "nm not found on PATH (binutils is required to verify the allocator wiring)",
+                );
+            }
+        }
     };
-    let output = std::process::Command::new(nm)
+    let output = std::process::Command::new(&nm)
         .arg(&binary)
         .env_remove("RUSTUP_TOOLCHAIN")
         .output();
@@ -384,13 +787,14 @@ pub fn verify_program_allocator(repo: &RepoInfo, bin: &str) -> RepoResult {
             return RepoResult::fail(
                 &name,
                 &format!(
-                    "nm failed on {}: {}",
+                    "{} failed on {}: {}",
+                    nm_desc,
                     binary.display(),
                     String::from_utf8_lossy(&o.stderr).trim()
                 ),
             );
         }
-        Err(e) => return RepoResult::fail(&name, &format!("failed to spawn nm: {}", e)),
+        Err(e) => return RepoResult::fail(&name, &format!("failed to spawn {}: {}", nm_desc, e)),
     };
     match check_allocator_symbols(&output) {
         Ok(()) => RepoResult::pass(
@@ -398,6 +802,32 @@ pub fn verify_program_allocator(repo: &RepoInfo, bin: &str) -> RepoResult {
             "one RustosAlloc static (libc ALLOCATOR), no program-local ALLOC",
         ),
         Err(e) => RepoResult::fail(&name, &e),
+    }
+}
+
+/// Locate `llvm-nm` in the active toolchain's sysroot: `rustc
+/// --print sysroot` + `/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-nm`.
+/// Returns `None` when `rustc` fails or the file is not there.
+pub fn find_llvm_nm() -> Option<String> {
+    let output = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sysroot = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let cand = PathBuf::from(sysroot)
+        .join("lib")
+        .join("rustlib")
+        .join("x86_64-unknown-linux-gnu")
+        .join("bin")
+        .join("llvm-nm");
+    if cand.is_file() {
+        Some(cand.to_string_lossy().into_owned())
+    } else {
+        None
     }
 }
 
@@ -595,6 +1025,163 @@ mod tests {
         let two = format!("{NM_FIXED}0000000000407f00 B _RNvNtCs7h9ePDcZgSm_11rustos_libc4heap9ALLOCATOR\n");
         let err = check_allocator_symbols(&two).unwrap_err();
         assert!(err.contains("exactly one"), "{err}");
+    }
+
+    #[test]
+    fn ramdisk_image_seeds_the_four_files() {
+        // Batch 14: the image `do_image` writes as ramdisk.img is
+        // exactly 1 MiB and carries the four seed files with the
+        // demo's contents — read back through the real reader, not
+        // the builder's own bookkeeping.
+        let image = build_ramdisk_image().unwrap();
+        assert_eq!(image.len(), 1024 * 1024);
+        let mut out = [0u8; 128];
+        let n = rustos_fs::reader::read_file_into(&image, "/hello.txt", &mut out).unwrap();
+        assert_eq!(&out[..n], b"Hello from RustOS!\n");
+        let n = rustos_fs::reader::read_file_into(&image, "/README.txt", &mut out).unwrap();
+        assert_eq!(
+            &out[..n],
+            b"RustOS 0.1.0\nA tiny operating system written in Rust.\nTry: help, ls, cat /hello.txt, uname\n"
+        );
+        let n = rustos_fs::reader::read_file_into(&image, "/etc/motd", &mut out).unwrap();
+        assert_eq!(&out[..n], b"Welcome to RustOS.\n");
+        let n = rustos_fs::reader::read_file_into(&image, "/etc/hostname", &mut out).unwrap();
+        assert_eq!(&out[..n], b"rustos\n");
+        // And the root lists exactly the three top-level entries.
+        let mut entries = [rustos_fs::reader::DirEntry {
+            inode: 0,
+            file_type: 0,
+            name: [0; rustos_fs::reader::MAX_NAME_LEN],
+            name_len: 0,
+        }; 64];
+        let n = rustos_fs::reader::list_dir_into(&image, "/", &mut entries).unwrap();
+        let names: Vec<&str> = entries[..n].iter().map(|e| e.name_str()).collect();
+        assert_eq!(names, vec!["hello.txt", "README.txt", "etc"]);
+        // The seed list itself is the four files, no more.
+        assert_eq!(RAMDISK_SEED_FILES.len(), 4);
+    }
+
+    #[test]
+    fn diskfs_image_seeds_the_five_files() {
+        // Batch 15: the image `do_image` writes as rustfs.img is
+        // exactly 8 MiB and carries the five seed files — the four
+        // ramdisk files plus the disk marker, which is how a boot
+        // proves it is looking at the disk fs, not the ramdisk.
+        let image = build_diskfs_image().unwrap();
+        assert_eq!(image.len(), DISKFS_SIZE_MB * 1024 * 1024);
+        let fs = rustos_fs::Filesystem::open(image.clone()).unwrap();
+        for (path, contents) in DISK_SEED_FILES {
+            assert_eq!(fs.read_file(path).unwrap(), contents.as_bytes(), "{path}");
+        }
+        let mut entries = [rustos_fs::reader::DirEntry {
+            inode: 0,
+            file_type: 0,
+            name: [0; rustos_fs::reader::MAX_NAME_LEN],
+            name_len: 0,
+        }; 64];
+        let n = rustos_fs::reader::list_dir_into(&image, "/", &mut entries).unwrap();
+        let names: Vec<&str> = entries[..n].iter().map(|e| e.name_str()).collect();
+        assert_eq!(names, vec!["hello.txt", "README.txt", "etc", "disk.txt"]);
+        assert_eq!(DISK_SEED_FILES.len(), 5);
+        // The disk marker is absent from the ramdisk.
+        let ramdisk = build_ramdisk_image().unwrap();
+        let mut out = [0u8; 128];
+        assert!(rustos_fs::reader::read_file_into(&ramdisk, "/disk.txt", &mut out).is_err());
+    }
+
+    #[test]
+    fn riscv_check_set_is_in_repo_order_and_excludes_host_only() {
+        // Every riscv check target is a repo the orchestrator knows,
+        // and the host-only crates stay out (see RISCV_CHECK_REPOS).
+        for name in RISCV_CHECK_REPOS {
+            assert!(
+                REPO_ORDER.contains(name),
+                "{name} is in RISCV_CHECK_REPOS but not in REPO_ORDER"
+            );
+        }
+        assert!(!RISCV_CHECK_REPOS.contains(&"rustos-shell"));
+        assert!(!RISCV_CHECK_REPOS.contains(&"rustos-netapps"));
+        assert!(!RISCV_CHECK_REPOS.contains(&"rustos-build"));
+        assert!(!RISCV_CHECK_REPOS.contains(&"rustos-image"));
+        // The minimum set from the Phase 0 plan is all present.
+        for name in [
+            "rustos-syscall",
+            "rustos-ipc",
+            "rustos-fs",
+            "rustos-scheduler",
+            "rustos-process",
+            "rustos-libc",
+            "rustos-coreutils",
+            "rustos-kernel",
+        ] {
+            assert!(RISCV_CHECK_REPOS.contains(&name), "{name} missing");
+        }
+        // rustos-hal comes before the kernel that depends on it.
+        let hal = REPO_ORDER.iter().position(|n| *n == "rustos-hal").unwrap();
+        let kernel = REPO_ORDER.iter().position(|n| *n == "rustos-kernel").unwrap();
+        assert!(hal < kernel);
+    }
+
+    #[test]
+    fn riscv_check_args() {
+        assert_eq!(
+            riscv_check_args_for("rustos-syscall"),
+            vec!["check", "--target", "riscv64gc-unknown-none-elf", "--lib"]
+        );
+        // rustos-fs needs its no_std feature on a bare-metal target.
+        assert_eq!(
+            riscv_check_args_for("rustos-fs"),
+            vec![
+                "check",
+                "--target",
+                "riscv64gc-unknown-none-elf",
+                "--features",
+                "no_std",
+                "--lib"
+            ]
+        );
+        // The kernel's binary is riscv64-buildable since Phase 1,
+        // so its check covers lib + bin (no --lib): `_start` and
+        // the panic handler live in the bin.
+        assert_eq!(
+            riscv_check_args_for("rustos-kernel"),
+            vec!["check", "--target", "riscv64gc-unknown-none-elf"]
+        );
+    }
+
+    #[test]
+    fn riscv_kernel_elf_detail_names_path_size_and_entry() {
+        let elf = Path::new("/root/rustos-kernel/target/riscv64gc-unknown-none-elf/debug/rustos-kernel");
+        let d = riscv_kernel_elf_detail(elf, 1_347_984);
+        assert!(d.contains("1347984"), "{d}");
+        assert!(d.contains("entry 0x80200000"), "{d}");
+        assert!(d.contains("qemu-system-riscv64"), "{d}");
+        assert!(d.contains("-bios default"), "{d}");
+        assert!(d.contains("-device virtio-blk-device,drive=hd0"), "{d}");
+        assert!(d.contains("-device virtio-gpu-device"), "{d}");
+        assert!(d.contains("-display gtk -serial stdio"), "{d}");
+        assert!(!d.contains("-nographic"), "{d}");
+        // Phase 7: user-mode networking for the virtio-net device.
+        assert!(d.contains("-netdev user,id=net0"), "{d}");
+        assert!(
+            d.contains("-device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56"),
+            "{d}"
+        );
+        assert!(d.contains(elf.to_str().unwrap()), "{d}");
+        assert_eq!(RISCV_KERNEL_ENTRY, 0x80200000);
+    }
+
+    #[test]
+    fn riscv_check_skips_a_missing_repo() {
+        let repo = RepoInfo {
+            name: "rustos-syscall".to_string(),
+            path: PathBuf::from("/nonexistent/rustos-syscall"),
+            present: false,
+        };
+        let r = cargo_check_riscv(&repo);
+        assert_eq!(r.status, StepStatus::Skipped);
+        assert_eq!(r.name, "rustos-syscall (riscv64)");
+        assert!(r.detail.contains("missing"));
     }
 
     #[test]

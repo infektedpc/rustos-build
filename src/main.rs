@@ -1,8 +1,10 @@
 //! rustos-build CLI: test | build | image | run | clean
 
 use rustos_build::{
-    any_failed, cargo_build, cargo_clean, cargo_test, discover_repos, find_on_path,
-    format_summary, run_command, verify_program_allocator, RepoResult, StepStatus, REPO_ORDER,
+    any_failed, cargo_build, cargo_build_riscv_kernel, cargo_build_riscv_program,
+    cargo_check_riscv, cargo_clean, cargo_test, discover_repos, find_on_path, format_summary,
+    run_command, verify_program_allocator, verify_program_allocator_for_target, RepoResult,
+    StepStatus, REPO_ORDER, RISCV_CHECK_REPOS,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -10,13 +12,35 @@ use std::process::ExitCode;
 fn usage() -> &'static str {
     "rustos-build — RustOS orchestrator\n\n\
      USAGE:\n  \
-     rustos-build test [--root <dir>]\n  \
-     rustos-build build [--root <dir>] [--size-mb 64]\n  \
+     rustos-build test [--root <dir>] [--arch <x86_64|riscv64|all>]\n  \
+     rustos-build build [--root <dir>] [--size-mb 64] [--arch <x86_64|riscv64|all>]\n  \
      rustos-build image [--root <dir>] [--kernel <elf>] [--size-mb 64]\n  \
      rustos-build run [--root <dir>] [--image <disk.img>] [--timeout 10] \\\n      \
      [--ovmf] [--ovmf-code <path>] [--ovmf-vars <path>]\n  \
      rustos-build clean [--root <dir>]\n\n\
      Default --root is the parent of this repo (the rust-os/ dir).\n\n\
+     `--arch` (test/build only; Phase 0 of the RISC-V port):\n  \
+     `x86_64` runs the host test suites (test) / the x86_64 disk-image\n  \
+     flow (build); `riscv64` runs only the riscv64 cross-checks\n  \
+     (`cargo check --target riscv64gc-unknown-none-elf` for the\n  \
+     shared crates + the kernel lib and bin), builds the riscv64\n  \
+     userspace programs (hello + sh + init, Phases 3–4), the riscv64\n  \
+     kernel ELF (Phase 1: entry 0x80200000) and the riscv64 disk\n  \
+     image (Phase 5: `disk-riscv.img`, a GPT disk with a single\n  \
+     RUSTFS partition — no ESP, QEMU `virt` boots the kernel\n  \
+     directly with `-kernel <elf>` plus `-drive\n  \
+     file=disk-riscv.img,format=raw,if=none,id=hd0 -device\n  \
+     virtio-blk-device,drive=hd0` and, since Phase 6,\n  \
+     `-device virtio-gpu-device -display gtk -serial stdio`\n  \
+     for the display — `-nographic` would kill it, so the\n  \
+     serial stays on stdio instead — and, since Phase 7,\n  \
+     `-netdev user,id=net0 -device virtio-net-device,netdev=net0,\\\n  \
+     mac=52:54:00:12:34:56` for the network (user-mode networking:\n  \
+     the guest is 10.0.2.15, the gateway 10.0.2.2 — only the\n  \
+     gateway answers ICMP under it, so the boot self-test pings\n  \
+     10.0.2.2 and the shell's `ping` defaults to it); `all`\n  \
+     runs both. `test` defaults to `all`; `build` defaults to\n  \
+     `x86_64`.\n\n\
      `image`/`build` produce a BOOTABLE UEFI/GPT disk via\n  \
      rustos-bootloader: the ESP holds efi/boot/bootx64.efi, the kernel\n  \
      (kernel-x86_64) and boot.json. Without rustos-bootloader present\n  \
@@ -48,6 +72,43 @@ fn repo<'a>(repos: &'a [rustos_build::RepoInfo], name: &str) -> Option<&'a rusto
     repos.iter().find(|r| r.name == name)
 }
 
+/// Build the riscv64 userspace programs (Phases 3–4 of the
+/// RISC-V port) and verify their allocator wiring: hello
+/// (0x83000000), sh (0x84000000), and init (0x85000000, Phase 4 —
+/// its riscv binary is what the kernel loads at boot). The slots
+/// moved up 32 MiB in Phase 5 (they were 0x81000000 /
+/// 0x82000000 / 0x83000000): the kernel heap grew to 16 MiB for
+/// the disk cache (see `rustos-kernel/src/arch/riscv64/layout.rs`).
+/// The kernel's build.rs embeds all three ELFs, so they must be
+/// built before the riscv64 kernel — the same order as the x86 flow
+/// (hello/sh/init before the kernel).
+fn build_riscv_programs(repos: &[rustos_build::RepoInfo], results: &mut Vec<RepoResult>) {
+    for (name, bin, entry) in [
+        ("rustos-hello", "hello", 0x8300_0000usize),
+        ("rustos-sh", "sh", 0x8400_0000usize),
+        ("rustos-init", "init", 0x8500_0000usize),
+    ] {
+        if let Some(repo) = repo(repos, name) {
+            if repo.present {
+                println!("building {} (riscv64) ...", name);
+                let r = cargo_build_riscv_program(repo, bin, entry);
+                let ok = r.status == StepStatus::Pass;
+                results.push(r);
+                if ok {
+                    // The allocator wiring check (Batch 9 exit(1)
+                    // bug), one arch over: llvm-nm, not host nm.
+                    println!("verifying {} allocator wiring (riscv64) ...", name);
+                    results.push(verify_program_allocator_for_target(
+                        repo,
+                        bin,
+                        "riscv64gc-unknown-none-elf",
+                    ));
+                }
+            }
+        }
+    }
+}
+
 fn do_test(root: &Path) -> (Vec<RepoResult>, bool) {
     let repos = discover_repos(root);
     let mut results = Vec::new();
@@ -63,6 +124,48 @@ fn do_test(root: &Path) -> (Vec<RepoResult>, bool) {
     (results, failed)
 }
 
+/// The riscv64 cross-checks (Phase 0 of the RISC-V port): `cargo
+/// check --target riscv64gc-unknown-none-elf` for every repo in
+/// [`RISCV_CHECK_REPOS`], in that order. This is the proof the
+/// shared crates really are shared — not a second test suite (the
+/// host suites above already cover behaviour).
+fn do_riscv_checks(root: &Path) -> (Vec<RepoResult>, bool) {
+    let repos = discover_repos(root);
+    let mut results = Vec::new();
+    for name in RISCV_CHECK_REPOS {
+        match repos.iter().find(|r| r.name == *name) {
+            Some(r) if r.present => {
+                println!("checking {} for riscv64 ...", r.name);
+                results.push(cargo_check_riscv(r));
+            }
+            Some(r) => results.push(RepoResult::skipped(
+                &format!("{name} (riscv64)"),
+                &r.path,
+            )),
+            None => results.push(RepoResult::skipped(
+                &format!("{name} (riscv64)"),
+                &root.join(name),
+            )),
+        }
+    }
+    let failed = any_failed(&results);
+    (results, failed)
+}
+
+/// Parse `--arch <x86_64|riscv64|all>`; `default` when absent.
+/// Anything else is an error (exit 2 with usage).
+fn parse_arch(rest: &[String], default: &'static str) -> Result<&'static str, String> {
+    match flag(rest, "--arch").as_deref() {
+        None => Ok(default),
+        Some("x86_64") => Ok("x86_64"),
+        Some("riscv64") => Ok("riscv64"),
+        Some("all") => Ok("all"),
+        Some(other) => Err(format!(
+            "unknown --arch '{other}' (want x86_64, riscv64, or all)"
+        )),
+    }
+}
+
 /// Build a bootable disk image.
 /// The bootable path uses `rustos-bootloader` (if present): its CLI
 /// wraps the `bootloader` crate's `DiskImageBuilder`, which embeds
@@ -72,6 +175,136 @@ fn do_test(root: &Path) -> (Vec<RepoResult>, bool) {
 /// the kernel file and is NOT UEFI-bootable on its own (it is a
 /// correctly partitioned container, not a bootable disk).
 /// Returns a RepoResult named "image".
+/// Append the seeded RUSTFS partition to a freshly built disk
+/// image (Batch 15). Builds the 8 MiB rustfs image seeded with
+/// [`rustos_build::DISK_SEED_FILES`], writes it next to disk.img
+/// as `rustfs.img` (kept and inspectable), and runs
+/// `rustos-image append-rustfs` against the built disk. The
+/// kernel mounts that partition at boot as its writable root fs.
+/// A failure here fails the image step loudly: an image without
+/// its disk partition would boot with the ramdisk as root and
+/// `write` answering `-EBADF` with no visible cause.
+fn append_rustfs(root: &Path, image: &Path) -> Result<String, String> {
+    let repos = discover_repos(root);
+    let image_repo = match repo(&repos, "rustos-image") {
+        Some(r) if r.present => r,
+        _ => {
+            return Err(format!(
+                "rustos-image missing: cannot append the RUSTFS partition to {}",
+                image.display()
+            ));
+        }
+    };
+    let rustfs_path = root.join("rustfs.img");
+    let rustfs_image = rustos_build::build_diskfs_image()?;
+    if let Err(e) = std::fs::write(&rustfs_path, &rustfs_image) {
+        return Err(format!(
+            "cannot write rustfs {}: {}",
+            rustfs_path.display(),
+            e
+        ));
+    }
+    let image_s = image.to_string_lossy().into_owned();
+    let rustfs_s = rustfs_path.to_string_lossy().into_owned();
+    match run_command(
+        &image_repo.path,
+        "cargo",
+        &[
+            "run",
+            "--quiet",
+            "--",
+            "append-rustfs",
+            "--image",
+            &image_s,
+            "--rustfs",
+            &rustfs_s,
+        ],
+    ) {
+        Ok((true, tail)) => Ok(format!(
+            "{} (rustfs.img {} bytes, {} seed files)",
+            tail.lines().next().unwrap_or("").trim(),
+            rustfs_image.len(),
+            rustos_build::DISK_SEED_FILES.len()
+        )),
+        Ok((false, tail)) => Err(format!(
+            "rustos-image append-rustfs failed: {}",
+            tail.lines().last().unwrap_or("").trim()
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// Build the riscv64 disk image (Phase 5): a GPT disk whose only
+/// partition is the seeded RUSTFS image — `disk-riscv.img` next
+/// to `disk.img`. Builds the same 8 MiB rustfs image as the x86
+/// flow ([`rustos_build::DISK_SEED_FILES`], written next to
+/// disk.img as `rustfs.img` — the same file `append_rustfs`
+/// writes, same content) and runs `rustos-image
+/// build-rustfs-disk` against it. No ESP: QEMU `virt` boots the
+/// kernel directly with `-kernel`, so the disk is data only.
+/// Returns a RepoResult named "disk-riscv". A failure here fails
+/// the riscv build loudly: an image without its disk partition
+/// would boot with no root fs and every file command answering
+/// `-ENOENT` with no visible cause.
+fn build_riscv_disk(root: &Path) -> RepoResult {
+    let repos = discover_repos(root);
+    let image_repo = match repo(&repos, "rustos-image") {
+        Some(r) if r.present => r,
+        _ => {
+            return RepoResult::fail(
+                "disk-riscv",
+                "rustos-image missing: cannot build the riscv64 disk image",
+            );
+        }
+    };
+    let rustfs_path = root.join("rustfs.img");
+    let rustfs_image = match rustos_build::build_diskfs_image() {
+        Ok(img) => img,
+        Err(e) => return RepoResult::fail("disk-riscv", &e),
+    };
+    if let Err(e) = std::fs::write(&rustfs_path, &rustfs_image) {
+        return RepoResult::fail(
+            "disk-riscv",
+            &format!("cannot write rustfs {}: {}", rustfs_path.display(), e),
+        );
+    }
+    let out = root.join("disk-riscv.img");
+    let out_s = out.to_string_lossy().into_owned();
+    let rustfs_s = rustfs_path.to_string_lossy().into_owned();
+    match run_command(
+        &image_repo.path,
+        "cargo",
+        &[
+            "run",
+            "--quiet",
+            "--",
+            "build-rustfs-disk",
+            "--rustfs",
+            &rustfs_s,
+            "--out",
+            &out_s,
+        ],
+    ) {
+        Ok((true, tail)) => RepoResult::pass(
+            "disk-riscv",
+            &format!(
+                "{} (rustfs.img {} bytes, {} seed files)",
+                tail.lines().next().unwrap_or("").trim(),
+                rustfs_image.len(),
+                rustos_build::DISK_SEED_FILES.len()
+            ),
+        ),
+        Ok((false, tail)) => RepoResult::fail(
+            "disk-riscv",
+            &format!(
+                "rustos-image build-rustfs-disk failed: {}",
+                tail.lines().last().unwrap_or("").trim()
+            ),
+        ),
+        Err(e) => RepoResult::fail("disk-riscv", &e),
+    }
+}
+
 fn do_image(root: &Path, kernel_arg: Option<&str>, size_mb: u64) -> RepoResult {
     let repos = discover_repos(root);
     // Resolve the kernel: explicit --kernel, else a built kernel binary.
@@ -104,20 +337,61 @@ fn do_image(root: &Path, kernel_arg: Option<&str>, size_mb: u64) -> RepoResult {
                     "kernel not found: build rustos-kernel first, or pass --kernel <elf>",
                 );
             };
+            // The ramdisk (Batch 14): build the 1 MiB rustfs image
+            // seeded with the four files, write it next to disk.img
+            // as ramdisk.img (kept and inspectable), and hand it to
+            // the bootloader CLI as --ramdisk — the UEFI stage loads
+            // it and the kernel installs it as its read-only root
+            // fs. A build error here fails the image step loudly:
+            // an image without its ramdisk would boot a shell whose
+            // `ls` / `cat` answer -ENOENT with no visible cause.
+            let ramdisk_path = root.join("ramdisk.img");
+            let ramdisk_image = match rustos_build::build_ramdisk_image() {
+                Ok(image) => image,
+                Err(e) => return RepoResult::fail("image", &e),
+            };
+            if let Err(e) = std::fs::write(&ramdisk_path, &ramdisk_image) {
+                return RepoResult::fail(
+                    "image",
+                    &format!(
+                        "cannot write ramdisk {}: {}",
+                        ramdisk_path.display(),
+                        e
+                    ),
+                );
+            }
             let kernel_s = kernel_path.to_string_lossy().into_owned();
+            let ramdisk_s = ramdisk_path.to_string_lossy().into_owned();
             return match run_command(
                 &boot.path,
                 "cargo",
-                &["run", "--quiet", "--", "--kernel", &kernel_s, "--out", &out_s],
+                &[
+                    "run",
+                    "--quiet",
+                    "--",
+                    "--kernel",
+                    &kernel_s,
+                    "--out",
+                    &out_s,
+                    "--ramdisk",
+                    &ramdisk_s,
+                ],
             ) {
-                Ok((true, tail)) => RepoResult::pass(
-                    "image",
-                    &format!(
-                        "bootable UEFI/GPT {} via rustos-bootloader ({}; --size-mb ignored: sized from content)",
-                        out.display(),
-                        tail.lines().next().unwrap_or("").trim()
+                Ok((true, tail)) => match append_rustfs(root, &out) {
+                    Ok(detail) => RepoResult::pass(
+                        "image",
+                        &format!(
+                            "bootable UEFI/GPT {} via rustos-bootloader ({}; ramdisk {} ({} bytes, {} seed files); {}; --size-mb ignored: sized from content)",
+                            out.display(),
+                            tail.lines().next().unwrap_or("").trim(),
+                            ramdisk_path.display(),
+                            ramdisk_image.len(),
+                            rustos_build::RAMDISK_SEED_FILES.len(),
+                            detail,
+                        ),
                     ),
-                ),
+                    Err(e) => RepoResult::fail("image", &e),
+                },
                 Ok((false, tail)) => RepoResult::fail(
                     "image",
                     &format!(
@@ -174,15 +448,19 @@ fn do_image(root: &Path, kernel_arg: Option<&str>, size_mb: u64) -> RepoResult {
             &size,
         ],
     ) {
-        Ok((true, _)) => RepoResult::pass(
-            "image",
-            &format!(
-                "built {} ({} MiB) from {} via rustos-image (kernel-only ESP: NOT UEFI-bootable, use rustos-bootloader)",
-                out.display(),
-                size_mb,
-                kernel_path.display()
+        Ok((true, _)) => match append_rustfs(root, &out) {
+            Ok(detail) => RepoResult::pass(
+                "image",
+                &format!(
+                    "built {} ({} MiB) from {} via rustos-image (kernel-only ESP: NOT UEFI-bootable, use rustos-bootloader); {}",
+                    out.display(),
+                    size_mb,
+                    kernel_path.display(),
+                    detail
+                ),
             ),
-        ),
+            Err(e) => RepoResult::fail("image", &e),
+        },
         Ok((false, tail)) => RepoResult::fail("image", &format!("rustos-image failed: {}", tail.lines().last().unwrap_or("").trim())),
         Err(e) => RepoResult::fail("image", &e),
     }
@@ -204,7 +482,26 @@ fn main() -> ExitCode {
     let sub = args[1].as_str();
     match sub {
         "test" => {
-            let (results, failed) = do_test(&root);
+            let arch = match parse_arch(rest, "all") {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    eprint!("{}", usage());
+                    return ExitCode::from(2);
+                }
+            };
+            let mut results = Vec::new();
+            let mut failed = false;
+            if arch != "riscv64" {
+                let (r, f) = do_test(&root);
+                results.extend(r);
+                failed |= f;
+            }
+            if arch != "x86_64" {
+                let (r, f) = do_riscv_checks(&root);
+                results.extend(r);
+                failed |= f;
+            }
             print!("{}", format_summary(&results));
             if failed {
                 ExitCode::from(1)
@@ -213,7 +510,59 @@ fn main() -> ExitCode {
             }
         }
         "build" => {
-            let (mut results, failed) = do_test(&root);
+            let arch = match parse_arch(rest, "x86_64") {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    eprint!("{}", usage());
+                    return ExitCode::from(2);
+                }
+            };
+            let (mut results, mut failed) = match arch {
+                // riscv64-only: no x86 flow at all — the riscv64
+                // kernel binary (and so its image) is Phase 1.
+                "riscv64" => (Vec::new(), false),
+                _ => do_test(&root),
+            };
+            if arch != "x86_64" {
+                let (r, f) = do_riscv_checks(&root);
+                results.extend(r);
+                failed |= f;
+            }
+            if arch == "riscv64" {
+                // Phases 3–5: the riscv64 userspace programs first
+                // (hello + sh + init — the kernel embeds their ELFs), then
+                // the riscv64 kernel ELF itself, then the riscv64 disk
+                // image (Phase 5: a GPT disk with a single RUSTFS
+                // partition, `disk-riscv.img` — no ESP, QEMU `virt`
+                // boots the kernel directly with `-kernel <elf>`
+                // plus `-drive file=disk-riscv.img … -device
+                // virtio-blk-device,drive=hd0`). The cross-checks
+                // above are the gate, the ELF + disk are the product.
+                if !failed {
+                    let repos = discover_repos(&root);
+                    build_riscv_programs(&repos, &mut results);
+                    match repo(&repos, "rustos-kernel") {
+                        Some(kernel) if kernel.present => {
+                            println!("building riscv64 kernel ...");
+                            results.push(cargo_build_riscv_kernel(kernel));
+                            if !any_failed(&results) {
+                                println!("building riscv64 disk image ...");
+                                results.push(build_riscv_disk(&root));
+                            }
+                        }
+                        _ => results.push(RepoResult::skipped(
+                            "rustos-kernel (riscv64 elf)",
+                            &root.join("rustos-kernel"),
+                        )),
+                    }
+                }
+                print!("{}", format_summary(&results));
+                if any_failed(&results) {
+                    return ExitCode::from(1);
+                }
+                return ExitCode::SUCCESS;
+            }
             if !failed {
                 let repos = discover_repos(&root);
                 // rustos-hello, rustos-sh, and rustos-init FIRST:
@@ -269,6 +618,27 @@ fn main() -> ExitCode {
                     }
                 }
                 results.push(do_image(&root, None, size_mb));
+                if arch == "all" {
+                    // Phases 3–5: the riscv64 userspace programs
+                    // first (the kernel embeds their ELFs), then
+                    // the riscv64 kernel ELF, then the riscv64 disk
+                    // image (`disk-riscv.img`, Phase 5) — the x86
+                    // flow above is the regression gate, these are
+                    // the new products. The kernel ELF boots
+                    // directly under QEMU `-kernel <elf>` with the
+                    // disk attached as a virtio-blk device.
+                    build_riscv_programs(&repos, &mut results);
+                    if let Some(kernel) = repo(&repos, "rustos-kernel") {
+                        if kernel.present {
+                            println!("building riscv64 kernel ...");
+                            results.push(cargo_build_riscv_kernel(kernel));
+                            if !any_failed(&results) {
+                                println!("building riscv64 disk image ...");
+                                results.push(build_riscv_disk(&root));
+                            }
+                        }
+                    }
+                }
             } else {
                 results.push(RepoResult::skipped("image", &root.join("rustos-image")));
             }
@@ -282,7 +652,7 @@ fn main() -> ExitCode {
         "image" => {
             let kernel = flag(rest, "--kernel");
             let r = do_image(&root, kernel.as_deref(), size_mb);
-            print!("{}", format_summary(&[r.clone()]));
+            print!("{}", format_summary(std::slice::from_ref(&r)));
             if r.status == StepStatus::Fail {
                 ExitCode::from(1)
             } else {
