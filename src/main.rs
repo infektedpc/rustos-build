@@ -24,7 +24,7 @@ fn usage() -> &'static str {
      flow (build); `riscv64` runs only the riscv64 cross-checks\n  \
      (`cargo check --target riscv64gc-unknown-none-elf` for the\n  \
      shared crates + the kernel lib and bin), builds the riscv64\n  \
-     userspace programs (hello + sh + init, Phases 3–4), the riscv64\n  \
+     userspace programs (hello + sh + init + compositor + terminal, Phases 3–4 and Desktop Phases 2–3), the riscv64\n  \
      kernel ELF (Phase 1: entry 0x80200000) and the riscv64 disk\n  \
      image (Phase 5: `disk-riscv.img`, a GPT disk with a single\n  \
      RUSTFS partition — no ESP, QEMU `virt` boots the kernel\n  \
@@ -38,7 +38,11 @@ fn usage() -> &'static str {
      mac=52:54:00:12:34:56` for the network (user-mode networking:\n  \
      the guest is 10.0.2.15, the gateway 10.0.2.2 — only the\n  \
      gateway answers ICMP under it, so the boot self-test pings\n  \
-     10.0.2.2 and the shell's `ping` defaults to it); `all`\n  \
+     10.0.2.2 and the shell's `ping` defaults to it) and, since\n  \
+     Desktop Phase 1, `-device virtio-keyboard-device -device\n  \
+     virtio-mouse-device` for the keyboard and mouse (DTB slots 3\n  \
+     and 4, after blk, gpu, net — the kernel probes every slot, so\n  \
+     the order is not load-bearing, but it is stable); `all`\n  \
      runs both. `test` defaults to `all`; `build` defaults to\n  \
      `x86_64`.\n\n\
      `image`/`build` produce a BOOTABLE UEFI/GPT disk via\n  \
@@ -79,14 +83,16 @@ fn repo<'a>(repos: &'a [rustos_build::RepoInfo], name: &str) -> Option<&'a rusto
 /// moved up 32 MiB in Phase 5 (they were 0x81000000 /
 /// 0x82000000 / 0x83000000): the kernel heap grew to 16 MiB for
 /// the disk cache (see `rustos-kernel/src/arch/riscv64/layout.rs`).
-/// The kernel's build.rs embeds all three ELFs, so they must be
+/// The kernel's build.rs embeds all five ELFs, so they must be
 /// built before the riscv64 kernel — the same order as the x86 flow
-/// (hello/sh/init before the kernel).
+/// (hello/sh/init/compositor/terminal before the kernel).
 fn build_riscv_programs(repos: &[rustos_build::RepoInfo], results: &mut Vec<RepoResult>) {
     for (name, bin, entry) in [
         ("rustos-hello", "hello", 0x8300_0000usize),
         ("rustos-sh", "sh", 0x8400_0000usize),
         ("rustos-init", "init", 0x8500_0000usize),
+        ("rustos-compositor", "compositor", 0x8600_0000usize),
+        ("rustos-terminal", "terminal", 0x8700_0000usize),
     ] {
         if let Some(repo) = repo(repos, name) {
             if repo.present {
@@ -531,7 +537,8 @@ fn main() -> ExitCode {
             }
             if arch == "riscv64" {
                 // Phases 3–5: the riscv64 userspace programs first
-                // (hello + sh + init — the kernel embeds their ELFs), then
+                // (hello + sh + init + compositor + terminal — the kernel
+                // embeds their ELFs), then
                 // the riscv64 kernel ELF itself, then the riscv64 disk
                 // image (Phase 5: a GPT disk with a single RUSTFS
                 // partition, `disk-riscv.img` — no ESP, QEMU `virt`
@@ -565,11 +572,13 @@ fn main() -> ExitCode {
             }
             if !failed {
                 let repos = discover_repos(&root);
-                // rustos-hello, rustos-sh, and rustos-init FIRST:
-                // the kernel's build.rs embeds all three ELFs, so
-                // the kernel build must find freshly built program
-                // binaries (otherwise it embeds empty placeholders
-                // and boots without userspace).
+                // rustos-hello, rustos-sh, rustos-init,
+                // rustos-compositor, and rustos-terminal FIRST: the
+                // kernel's build.rs embeds all five ELFs, so the
+                // kernel build must
+                // find freshly built program binaries (otherwise
+                // it embeds empty placeholders and boots without
+                // userspace).
                 if let Some(hello) = repo(&repos, "rustos-hello") {
                     if hello.present {
                         println!("building rustos-hello ...");
@@ -608,6 +617,30 @@ fn main() -> ExitCode {
                         if ok {
                             println!("verifying rustos-init allocator wiring ...");
                             results.push(verify_program_allocator(init, "init"));
+                        }
+                    }
+                }
+                if let Some(compositor) = repo(&repos, "rustos-compositor") {
+                    if compositor.present {
+                        println!("building rustos-compositor ...");
+                        let r = cargo_build(compositor);
+                        let ok = r.status == StepStatus::Pass;
+                        results.push(r);
+                        if ok {
+                            println!("verifying rustos-compositor allocator wiring ...");
+                            results.push(verify_program_allocator(compositor, "compositor"));
+                        }
+                    }
+                }
+                if let Some(terminal) = repo(&repos, "rustos-terminal") {
+                    if terminal.present {
+                        println!("building rustos-terminal ...");
+                        let r = cargo_build(terminal);
+                        let ok = r.status == StepStatus::Pass;
+                        results.push(r);
+                        if ok {
+                            println!("verifying rustos-terminal allocator wiring ...");
+                            results.push(verify_program_allocator(terminal, "terminal"));
                         }
                     }
                 }

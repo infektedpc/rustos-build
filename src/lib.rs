@@ -67,6 +67,25 @@ pub const REPO_ORDER: &[&str] = &[
     // It is the FIRST userspace program the kernel loads, and it
     // spawns the shell and hello itself.
     "rustos-init",
+    // The userspace compositor (Desktop Phase 2): same shape as
+    // rustos-hello, rustos-sh, and rustos-init — depends on
+    // rustos-libc + rustos-fb, embedded by the kernel's build.rs,
+    // built BEFORE the kernel. Init spawns it last (after the shell
+    // and hello), so it takes pid 6 on riscv64.
+    "rustos-compositor",
+    // The userspace GUI plumbing library (Desktop Phase 3):
+    // font rendering + 2D drawing for userspace clients of the
+    // compositor. Lib-only (no binary), so the `build` flow has
+    // no allocator check or binary step for it; `cargo test`
+    // covers it — tested before the terminal, which uses it.
+    "rustos-gui",
+    // The terminal app (Desktop Phase 3): same shape as
+    // rustos-hello, rustos-sh, rustos-init, and rustos-compositor
+    // — depends on rustos-libc + rustos-sh + rustos-gui, embedded
+    // by the kernel's build.rs, built BEFORE the kernel. Init
+    // spawns it last (after the compositor), so it takes pid 7 on
+    // riscv64.
+    "rustos-terminal",
     "rustos-installer",
 ];
 
@@ -302,13 +321,15 @@ pub fn run_command(dir: &Path, program: &str, args: &[&str]) -> Result<(bool, St
 /// (`x86_64-unknown-none` in its `.cargo/config.toml`), which has no `std`
 /// or test harness, so its host unit tests must name the host target
 /// explicitly: `cargo test --target x86_64-unknown-linux-gnu`.
-/// `rustos-hello` and `rustos-sh` have the same shape (a
+/// `rustos-hello`, `rustos-sh`, `rustos-init`,
+/// `rustos-compositor`, and `rustos-terminal` have the same shape (a
 /// `.cargo/config.toml` pinning `x86_64-unknown-none` for the program
 /// binary, while their lib tests need `std`), so they get the same
 /// special case. Every other repo tests with plain `cargo test`.
 pub fn test_args_for(name: &str) -> Vec<&'static str> {
     match name {
-        "rustos-kernel" | "rustos-hello" | "rustos-sh" | "rustos-init" => {
+        "rustos-kernel" | "rustos-hello" | "rustos-sh" | "rustos-init" | "rustos-compositor"
+        | "rustos-terminal" => {
             vec!["test", "--quiet", "--target", "x86_64-unknown-linux-gnu"]
         }
         _ => vec!["test", "--quiet"],
@@ -356,6 +377,9 @@ pub const RISCV_CHECK_REPOS: &[&str] = &[
     "rustos-hello",
     "rustos-sh",
     "rustos-init",
+    "rustos-compositor",
+    "rustos-gui",
+    "rustos-terminal",
     "rustos-kernel",
 ];
 
@@ -437,11 +461,15 @@ pub const RISCV_KERNEL_ENTRY: usize = 0x80200000;
 /// the serial log on stdout — `-nographic` would kill the
 /// display, so it is gone. Phase 7 adds the net device (slot 2):
 /// user-mode networking, guest 10.0.2.15, gateway 10.0.2.2 —
-/// only the gateway answers ICMP under it. Run it from the
+/// only the gateway answers ICMP under it. Desktop Phase 1 adds
+/// the keyboard device (slot 3) and the mouse device (slot 4),
+/// in that order, after the net device: the kernel probes every
+/// virtio-mmio slot, so the order is not load-bearing, but it is
+/// stable — blk, gpu, net, keyboard, mouse. Run it from the
 /// rust-os/ dir (the disk image path is relative to it).
 pub fn riscv_kernel_elf_detail(elf: &Path, size: u64) -> String {
     format!(
-        "riscv64 kernel ELF {} ({} bytes, entry 0x{:x}) — boot: qemu-system-riscv64 -machine virt -m 512M -display gtk -serial stdio -bios default -kernel {} -drive file=disk-riscv.img,format=raw,if=none,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-gpu-device -netdev user,id=net0 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56",
+        "riscv64 kernel ELF {} ({} bytes, entry 0x{:x}) — boot: qemu-system-riscv64 -machine virt -m 512M -display gtk -serial stdio -bios default -kernel {} -drive file=disk-riscv.img,format=raw,if=none,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-gpu-device -netdev user,id=net0 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56 -device virtio-keyboard-device -device virtio-mouse-device",
         elf.display(),
         size,
         RISCV_KERNEL_ENTRY,
@@ -1165,6 +1193,21 @@ mod tests {
         assert!(d.contains("-netdev user,id=net0"), "{d}");
         assert!(
             d.contains("-device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56"),
+            "{d}"
+        );
+        // Desktop Phase 1: the virtio keyboard and mouse, in
+        // that order, after the net device (DTB slots 3 and 4 —
+        // blk, gpu, net, keyboard, mouse).
+        assert!(d.contains("-device virtio-keyboard-device"), "{d}");
+        assert!(d.contains("-device virtio-mouse-device"), "{d}");
+        assert!(
+            d.find("-device virtio-net-device").unwrap()
+                < d.find("-device virtio-keyboard-device").unwrap(),
+            "{d}"
+        );
+        assert!(
+            d.find("-device virtio-keyboard-device").unwrap()
+                < d.find("-device virtio-mouse-device").unwrap(),
             "{d}"
         );
         assert!(d.contains(elf.to_str().unwrap()), "{d}");
